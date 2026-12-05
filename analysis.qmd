@@ -1,0 +1,904 @@
+---
+title: "Metadata bridge between GitHub and bio.tools: analysis"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    code-tools: true
+    embed-resources: true
+    theme: cosmo
+execute:
+  warning: false
+jupyter: python3
+---
+
+The first block loads the libraries and fixes the Zenodo record, the random seed and the
+folder for results.
+
+```{python}
+#| label: setup
+import hashlib
+import io
+import json
+import logging
+import re
+import zipfile
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import plotstyles
+import requests
+import seaborn as sns
+from matplotlib.patches import Patch
+from plotstyles import annotate
+from scipy import stats
+
+logging.disable(logging.CRITICAL)  # silences the evaluator, which logs every record
+from biotools_quality.analyzers.quality_analyzer import QualityAnalyzer
+from diff_fuse.domain.array_keys import suggest_keys_for_array
+from diff_fuse.domain.diff import build_stable_root_diff_tree
+from diff_fuse.models.arrays import ArrayStrategy, ArrayStrategyMode
+
+ZENODO_RECORD = 24850806
+SEED = 20260814
+RESULTS = Path("results")
+FIGURES = RESULTS / "figures"
+FIGURES.mkdir(parents=True, exist_ok=True)
+```
+
+## Data
+
+The curation logs and metadata records come from
+[10.5281/zenodo.24850806](https://doi.org/10.5281/zenodo.24850806), downloaded through the
+Zenodo API on the first run.
+
+- **Study 1** compares creating new bio.tools entries by hand and with the bridge.
+- **Study 2** merges bridge output into entries that already existed.
+- **Suggestions** are the pull requests and issues the bridge opened on GitHub repositories.
+
+The code below downloads the deposit once, checks every file against its Zenodo checksum
+and reads the four logs.
+
+```{python}
+#| label: data
+def download(record: int, target: Path) -> None:
+    """Fetch a Zenodo record, verify every checksum and unpack the archives."""
+    response = requests.get(f"https://zenodo.org/api/records/{record}", timeout=60)
+    response.raise_for_status()
+    contents = {}
+    for file in response.json()["files"]:
+        content = requests.get(file["links"]["self"], timeout=300).content
+        algorithm, checksum = file["checksum"].split(":")
+        if hashlib.new(algorithm, content).hexdigest() != checksum:
+            raise ValueError(f"checksum mismatch: {file['key']}")
+        contents[file["key"]] = content
+
+    target.mkdir(parents=True)
+    for name, content in contents.items():
+        if name.endswith(".zip"):
+            zipfile.ZipFile(io.BytesIO(content)).extractall(target)
+        else:
+            (target / name).write_bytes(content)
+
+
+DATA = Path("data") / str(ZENODO_RECORD)
+if not DATA.exists():
+    download(ZENODO_RECORD, DATA)
+
+
+def log(name: str) -> pd.DataFrame:
+    """A log from the deposit, with lower-case column names."""
+    return pd.read_csv(DATA / name, sep="\t").rename(columns=str.lower)
+
+
+def record(path: str) -> dict:
+    """A bio.tools record from the deposit."""
+    return json.loads((DATA / "curation_entries" / path).read_text())
+
+
+manual = log("curation_log/study1a_manual.tsv")
+bridge = log("curation_log/study1b_bridge.tsv")
+existing = log("curation_log/study2_existing.tsv")
+suggestions = log("suggestions_log/suggestions.tsv")
+```
+
+## Measures
+
+### Annotation quality
+
+Every record is scored from 0 to 100 with the
+[bio.tools annotation quality evaluator](https://github.com/bio-tools/bio.tools-annotation-quality-evaluation/tree/0.9.1),
+version 0.9.1. Merged records in Study 2 keep the identifiers of the entry they were merged
+into, because the registry assigns those. The code below defines both steps.
+
+```{python}
+#| label: quality
+analyzer = QualityAnalyzer()
+
+
+def score(entry: dict) -> dict:
+    """The quality score of a record and its components."""
+    metrics = analyzer.analyze_tool(entry).metrics
+    return {
+        "quality": round(metrics.overall_score, 1),
+        "standards": metrics.standards_score,
+        "completeness": metrics.completeness_score,
+        "field_completeness": metrics.field_completeness,
+    }
+
+
+def with_identifiers(entry: dict, source: dict) -> dict:
+    """The entry with the registry identifiers of the source where it has none."""
+    identifiers = ("biotoolsID", "biotoolsCURIE")
+    return entry | {k: source[k] for k in identifiers if not entry.get(k) and source.get(k)}
+```
+
+### Suggestions
+
+Each non-empty value the bridge proposed counts as one suggestion. In Study 1 it is compared
+with the curator's record. In Study 2 it is compared with both the existing and the merged
+record, aligned with [Diff Fuse](https://github.com/bio-tools/diff-fuse/tree/v1.0.0), the tool
+the curators merged with. Empty and repeated list items are ignored. The code below defines
+the outcome labels, the Study 1 comparison (`new_entry_outcomes`) and the Study 2 alignment
+and comparison (`merge_outcomes`).
+
+```{python}
+#| label: suggestions
+NEW_OUTCOMES = {
+    "unchanged": "Accepted unchanged",
+    "modified": "Accepted modified",
+    "discarded": "Discarded",
+}
+MERGE_OUTCOMES = {
+    "accepted": "Accepted over existing",
+    "modified": "Accepted after modification",
+    "agreed": "Agreed with existing",
+    "discarded_existing": "Discarded for existing value",
+    "discarded_missing": "Discarded for missing value",
+}
+# Fields the registry assigns or that describe the API response, not the tool.
+SERVER_FIELDS = {
+    "additionDate",
+    "lastUpdate",
+    "owner",
+    "editPermission",
+    "homepage_status",
+    "elixir_badge",
+    "confidence_flag",
+    "validated",
+    "biotoolsID",
+    "biotoolsCURIE",
+}
+
+
+def empty(value) -> bool:
+    return value in (None, "", [], {})
+
+
+def top_field(path: str) -> str:
+    """The top-level field of a path such as function[0].operation."""
+    return re.split(r"[.\[]", path)[0]
+
+
+def leaves(value, path=""):
+    """Every scalar in a record, with its path."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from leaves(item, f"{path}.{key}" if path else key)
+    elif isinstance(value, list):
+        for i, item in enumerate(value):
+            yield from leaves(item, f"{path}[{i}]")
+    else:
+        yield path, value
+
+
+def new_entry_outcomes(proposed: dict, curated: dict) -> pd.DataFrame:
+    """Study 1: what the curator did with each suggestion, compared by path."""
+    final = dict(leaves(curated))
+
+    def outcome(path, value):
+        if empty(final.get(path)):
+            return "discarded"
+        return "unchanged" if final[path] == value else "modified"
+
+    return pd.DataFrame([
+        {"field": top_field(path), "outcome": outcome(path, value)}
+        for path, value in leaves(proposed)
+        if not empty(value)
+    ])
+
+
+# Study 2 records are compared on a Diff Fuse tree, which lines up list items across records.
+def tidy(value):
+    """The record without empty or repeated list items, which cannot be aligned."""
+    if isinstance(value, dict):
+        return {key: tidy(item) for key, item in value.items()}
+    if isinstance(value, list):
+        items = []
+        for item in map(tidy, value):
+            if not empty(item) and item not in items:
+                items.append(item)
+        return items
+    return value
+
+
+def at(entry: dict, path: str):
+    """The value at a path such as function[0].operation."""
+    for key, index in re.findall(r"([^.\[\]]+)|\[(\d+)\]", path):
+        if key:
+            entry = entry.get(key) if isinstance(entry, dict) else None
+        elif isinstance(entry, list) and int(index) < len(entry):
+            entry = entry[int(index)]
+        else:
+            entry = None
+    return entry
+
+
+def nodes(root):
+    """Every node of a diff tree below the root."""
+    stack = list(root.children or [])
+    while stack:
+        node = stack.pop()
+        stack.extend(node.children or [])
+        yield node
+
+
+def align(entries: dict[str, dict]):
+    """Diff tree with list items matched by value or identifying key, as in the interface."""
+    documents = {name: (True, entry) for name, entry in entries.items()}
+    tree = build_stable_root_diff_tree(per_doc_values=documents, array_strategies_by_node_id={})
+    strategies = {}
+    for node in nodes(tree):
+        if node.kind != "array":
+            continue
+        lists = {
+            name: items
+            for name, entry in entries.items()
+            if isinstance(items := at(entry, node.path), list) and items
+        }
+        if not lists:
+            continue
+        if not any(isinstance(item, dict) for items in lists.values() for item in items):
+            strategies[node.node_id] = ArrayStrategy(mode=ArrayStrategyMode.value)
+        elif keys := suggest_keys_for_array(lists, top_k=1):
+            strategies[node.node_id] = ArrayStrategy(mode=ArrayStrategyMode.keyed, key=keys[0].key)
+        else:
+            strategies[node.node_id] = ArrayStrategy(mode=ArrayStrategyMode.index)
+    return build_stable_root_diff_tree(
+        per_doc_values=documents, array_strategies_by_node_id=strategies
+    )
+
+
+def slot_value(node, name: str):
+    """A record's value at a node, compared without case, or None if it has none."""
+    slot = (node.per_doc or {}).get(name)
+    return canonical(slot.value) if slot and slot.present and not empty(slot.value) else None
+
+
+def canonical(value):
+    return value.strip().lower() if isinstance(value, str) else json.dumps(value)
+
+
+def merge_outcomes(before: dict, proposed: dict, after: dict) -> dict:
+    """Study 2: how each suggestion was resolved against the existing value."""
+    records = {"before": before, "proposed": proposed, "after": after}
+    outcomes = dict.fromkeys(MERGE_OUTCOMES, 0)
+    for node in nodes(align({name: tidy(entry) for name, entry in records.items()})):
+        if node.children or top_field(node.path) in SERVER_FIELDS:
+            continue
+        old, new, final = (slot_value(node, name) for name in records)
+        if new is None:
+            continue
+        if final == new:
+            outcome = "agreed" if old == new else "accepted"
+        elif final is None:
+            outcome = "discarded_missing"
+        else:
+            outcome = "discarded_existing" if final == old else "modified"
+        outcomes[outcome] += 1
+    return outcomes
+
+
+def added_fields(before: dict, after: dict) -> list[str]:
+    """Fields empty before the merge and filled after it."""
+    return [
+        field
+        for field, value in after.items()
+        if field not in SERVER_FIELDS and not empty(value) and empty(before.get(field))
+    ]
+```
+
+The next block applies these measures to every entry in both studies and saves the
+results to `results/study1.csv` and `results/study2.csv`.
+
+```{python}
+#| label: measure
+# Study 1: score every finished entry and classify the suggestions in the bridge condition.
+manual["record"] = manual.entry_manual_curated.map(record)
+bridge["record"] = bridge.entry_bridge_curated.map(record)
+study1 = (
+    pd.concat({"Manual": manual, "Bridge": bridge}, names=["condition"])
+    .reset_index("condition")
+    .reset_index(drop=True)
+    .rename(columns={"curation_seconds": "seconds"})
+)
+study1 = study1.join(pd.DataFrame([score(entry) for entry in study1.record]))
+
+proposals = pd.concat(
+    {
+        row.tool_name: new_entry_outcomes(record(row.entry_bridge_raw), row.record)
+        for row in bridge.itertuples()
+    },
+    names=["tool_name"],
+).reset_index("tool_name")
+outcomes1 = proposals.value_counts(["tool_name", "outcome"]).unstack(fill_value=0)
+study1 = study1.join(outcomes1[list(NEW_OUTCOMES)], on="tool_name")
+study1.loc[study1.condition == "Manual", list(NEW_OUTCOMES)] = np.nan
+
+# Study 2: score each entry before and after the merge and classify the suggestions.
+study2 = existing.rename(columns={"curation_seconds": "seconds"})
+before = study2.entry_existing.map(record)
+proposed = study2.entry_bridge_raw.map(record)
+after = study2.entry_bridge_curated.map(record)
+study2["before"] = [score(b)["quality"] for b in before]
+study2["after"] = [score(with_identifiers(a, b))["quality"] for a, b in zip(after, before)]
+study2["change"] = (study2.after - study2.before).round(1)
+study2["added"] = [added_fields(b, a) for b, a in zip(before, after)]
+study2 = study2.join(pd.DataFrame(list(map(merge_outcomes, before, proposed, after))))
+
+study1.drop(columns="record").to_csv(RESULTS / "study1.csv", index=False)
+study2.assign(added=study2.added.str.join(";")).to_csv(RESULTS / "study2.csv", index=False)
+```
+
+This block defines the statistics used below: bootstrap intervals with a fixed seed,
+equivalence tests, Spearman correlations, and a helper that shows results as a table.
+
+```{python}
+#| label: statistics
+rng = np.random.default_rng(SEED)
+
+
+def bootstrap(*samples, statistic=np.median, n=10_000):
+    """95% percentile interval for a statistic, or for its difference between two samples."""
+    draws = [statistic(rng.choice(np.asarray(s, float), (n, len(s))), axis=1) for s in samples]
+    return np.percentile(draws[0] if len(draws) == 1 else draws[1] - draws[0], [2.5, 97.5])
+
+
+def equivalence(a, b, margin):
+    """Two one-sided Welch tests against a margin in either direction."""
+    return max(
+        stats.ttest_ind(b, a - margin, equal_var=False, alternative="greater").pvalue,
+        stats.ttest_ind(b, a + margin, equal_var=False, alternative="less").pvalue,
+    )
+
+
+def correlation(x, y) -> str:
+    result = stats.spearmanr(x, y)
+    return f"ρ = {result.statistic:+.2f}, p = {result.pvalue:.2g}"
+
+
+def table(rows):
+    """A list of rows as a table, or a dict as measures and results."""
+    if isinstance(rows, dict):
+        rows = pd.DataFrame(rows.items(), columns=["Measure", "Result"])
+    return pd.DataFrame(rows).style.hide()
+```
+
+This block sets the figure style and colours, and defines the plotting helpers the
+figures share.
+
+```{python}
+#| label: style
+# Figures use the editorial style of plotstyles, with colours named from its palette.
+plotstyles.use()
+INK, MUTED, NEUTRAL, RULE = (plotstyles.color(n) for n in ("ink", "ink_muted", "neutral", "rule"))
+GREEN, VERMILION, MINT = (plotstyles.color(n) for n in ("green", "vermilion", "mint"))
+LAVENDER, BUTTER = plotstyles.color("lavender"), plotstyles.color("butter")
+CONDITIONS = {"Manual": VERMILION, "Bridge": GREEN}
+NEW_COLORS = dict(zip(NEW_OUTCOMES, [GREEN, MINT, VERMILION]))
+MERGE_COLORS = dict(zip(MERGE_OUTCOMES, [GREEN, MINT, LAVENDER, BUTTER, VERMILION]))
+WIDTH = plotstyles.figsize("full")[0]
+SMALL = plotstyles.theme().typography.size("annotation")
+
+
+def grid(ax, axis=None):
+    """Grid lines on one axis only, or none; the style draws them on y."""
+    ax.grid(False)
+    if axis:
+        ax.grid(True, axis=axis)
+
+
+def legend(fig, colors, *extra):
+    """One key below the figure: a patch per colour, then any extra entries."""
+    handles = [Patch(color=color, label=label) for label, color in colors.items()]
+    annotate.legend(fig, handles=[*handles, *extra], columns=3 if len(colors) > 4 else None)
+
+
+def key(shape, label, **kwargs):
+    """Legend entry for a marker."""
+    return plt.Line2D([], [], linestyle="none", marker=shape, label=label, **kwargs)
+
+
+def mean_key():
+    return key("D", "Overall mean", color=INK, markersize=5)
+
+
+def tool_key():
+    return key("o", "One tool", color=LAVENDER, markersize=5)
+
+
+def distribution(ax, data, x, y, order, size=5):
+    """A box per condition in its colour, with each tool on top as a lavender point."""
+    common = dict(
+        data=data,
+        x=x,
+        y=y,
+        order=order,
+        hue="condition",
+        hue_order=list(CONDITIONS),
+        dodge=x != "condition",
+        ax=ax,
+        legend=False,
+    )
+    whiskers = {"color": NEUTRAL, "linewidth": 0.9}  # grey extent, no box outline
+    box = plotstyles.seaborn_kwargs(
+        "boxplot", boxprops={"edgecolor": "none"}, whiskerprops=whiskers, capprops=whiskers
+    )
+    sns.boxplot(**common, palette=CONDITIONS, width=0.6, showfliers=False, **box)
+    np.random.seed(SEED)  # the strip plot's jitter
+    sns.stripplot(
+        **common,
+        palette=[LAVENDER, LAVENDER],
+        jitter=0.13,
+        alpha=0.85,
+        size=size,
+        **plotstyles.seaborn_kwargs("stripplot", **plotstyles.ring()),
+    )
+    ax.set_xlabel("")
+
+
+def outcome_bars(ax, data, colors):
+    """One stacked bar per tool, grouped by curator."""
+    data = data.sort_values("curator_name", kind="stable")
+    curator = data.curator_name.str.removeprefix("CURATOR_").astype(int).to_numpy()
+    x = np.arange(len(data)) + 1.2 * (curator - 1)
+    bottom = np.zeros(len(data))
+    for outcome, color in colors.items():
+        values = data[outcome].to_numpy(float)
+        ax.bar(x, values, 0.82, bottom, color=color, **plotstyles.ring())
+        bottom += values
+    groups = np.unique(curator)
+    ax.set_xticks([x[curator == c].mean() for c in groups], [f"C{c}" for c in groups])
+
+
+def save(fig, name):
+    fig.savefig(FIGURES / f"{name}.png")
+    plt.show()
+```
+
+## Study 1: creating entries
+
+```{python}
+#| label: conditions
+# Each condition's times and scores, and each curator's means, for the tables and figures below.
+condition = study1.groupby("condition")
+time_m, time_b = (condition.get_group(c).seconds for c in CONDITIONS)
+quality_m, quality_b = (condition.get_group(c).quality for c in CONDITIONS)
+curators = study1.groupby(["condition", "curator_name"])[["seconds", "quality"]].mean()
+curators_m, curators_b = curators.loc["Manual"], curators.loc["Bridge"]
+curator_change = curators_b - curators_m
+
+
+def curator_effect(column):
+    """Whether curators differ from each other within a condition."""
+    effect = {}
+    for name in CONDITIONS:
+        groups = condition.get_group(name).groupby("curator_name")[column]
+        p = stats.kruskal(*(values for _, values in groups)).pvalue
+        effect[f"Differences between curators, {name.lower()} (Kruskal-Wallis)"] = f"p = {p:.2g}"
+    return effect
+```
+
+```{python}
+#| label: fig-study1-pooled
+#| fig-cap: "Curation time and annotation quality of manually curated and bridge-assisted entries."
+fig, axes = plt.subplots(1, 2, figsize=(WIDTH, 3.5))
+time_gap = f"{time_b.median() - time_m.median():+.0f} s"
+quality_gap = f"{quality_b.median() - quality_m.median():+.1f} points"
+for ax, column, title, unit, gap in [
+    (axes[0], "seconds", "Curation time", "Seconds", time_gap),
+    (axes[1], "quality", "Annotation quality", "Quality score", quality_gap),
+]:
+    distribution(ax, study1, "condition", column, list(CONDITIONS))
+    ax.set_ylabel(unit)
+    annotate.axes_title(ax, title, f"median {gap} with the bridge")
+legend(fig, CONDITIONS, tool_key())
+save(fig, "study1_pooled")
+```
+
+### Curation time
+
+```{python}
+#| label: tbl-time
+#| tbl-cap: "Curation time per tool."
+table([
+    {
+        "Condition": name,
+        "Tools": len(s),
+        "Median (s)": f"{s.median():.0f}",
+        "Mean (s)": f"{s.mean():.0f}",
+        "SD (s)": f"{s.std():.0f}",
+        "Tools per hour": f"{3600 / s.mean():.1f}",
+    }
+    for name, s in zip(CONDITIONS, [time_m, time_b])
+])
+```
+
+```{python}
+#| label: tbl-time-tests
+#| tbl-cap: "Effect of the bridge on curation time."
+u, p = stats.mannwhitneyu(time_m, time_b)
+low, high = bootstrap(time_m, time_b)
+saved = (time_m.median() - time_b.median()) / 60
+faster_p = stats.wilcoxon(curator_change.seconds).pvalue
+# Correlation of each curator's times with the order they appear in the log.
+trend = study1.groupby(["condition", "curator_name"]).seconds.apply(
+    lambda s: stats.spearmanr(range(len(s)), s).statistic
+)
+rows = {
+    "Reduction in median time": (
+        f"{1 - time_b.median() / time_m.median():.0%}, "
+        f"{saved:.1f} min (95% CI {-high / 60:.1f} to {-low / 60:.1f})"
+    ),
+    "Mann-Whitney U": f"U = {u:.0f}, p = {p:.2g}, r = {1 - 2 * u / len(time_m) / len(time_b):.3f}",
+    "Curators faster with the bridge": (
+        f"{(curator_change.seconds < 0).sum()} of {len(curator_change)} "
+        f"(Wilcoxon p = {faster_p:.3g})"
+    ),
+    "Spread of curation time (Brown-Forsythe)": f"p = {stats.levene(time_m, time_b).pvalue:.3g}",
+} | curator_effect("seconds")
+for name in CONDITIONS:
+    trend_p = stats.wilcoxon(trend[name]).pvalue
+    rows[f"Trend over a curator's session, {name.lower()}"] = (
+        f"mean ρ = {trend[name].mean():+.2f} (Wilcoxon p = {trend_p:.2g})"
+    )
+table(rows)
+```
+
+### Annotation quality
+
+```{python}
+#| label: tbl-quality
+#| tbl-cap: "Annotation quality per entry. Standards, completeness and field completeness are components of the score."
+components = {
+    "Quality score": "quality",
+    "Standards": "standards",
+    "Completeness": "completeness",
+    "Field completeness": "field_completeness",
+}
+rows = []
+for label, column in components.items():
+    m, b = (condition.get_group(c)[column] for c in CONDITIONS)
+    rows.append({
+        "Measure": label,
+        "Manual": f"{m.mean():.2f} ± {m.std():.2f}",
+        "Bridge": f"{b.mean():.2f} ± {b.std():.2f}",
+        "Mann-Whitney p": f"{stats.mannwhitneyu(m, b).pvalue:.3f}",
+    })
+table(rows)
+```
+
+```{python}
+#| label: tbl-quality-tests
+#| tbl-cap: "Effect of the bridge on annotation quality."
+MARGIN = 2  # quality points either way that count as equivalent
+low, high = bootstrap(quality_m, quality_b, statistic=np.mean)
+higher = (curator_change.quality > 0).sum()
+rows = {
+    "Difference in mean quality": (
+        f"{quality_b.mean() - quality_m.mean():+.2f} points (95% CI {low:+.2f} to {high:+.2f})"
+    ),
+    f"Equivalence within ±{MARGIN} points (TOST)": (
+        f"p = {equivalence(quality_m, quality_b, MARGIN):.2g}"
+    ),
+    "Spread of quality (Brown-Forsythe)": f"p = {stats.levene(quality_m, quality_b).pvalue:.2g}",
+    "Range": (
+        f"{quality_m.min()} to {quality_m.max()} manual, "
+        f"{quality_b.min()} to {quality_b.max()} bridge"
+    ),
+    "Curators with higher quality with the bridge": f"{higher} of {len(curator_change)}",
+} | curator_effect("quality")
+for name in CONDITIONS:
+    group = condition.get_group(name)
+    rows[f"Time against quality, {name.lower()}"] = correlation(group.seconds, group.quality)
+table(rows)
+```
+
+### Per curator
+
+```{python}
+#| label: fig-study1-curators
+#| fig-cap: "Effect of the bridge per curator (C1-C7). Left and centre: each curator's mean curation time and annotation quality. Right: the change in both."
+fig, axes = plt.subplots(1, 3, figsize=(WIDTH, 3.1))
+short = curator_change.index.str.replace("CURATOR_", "C")
+faster = f"{(curator_change.seconds < 0).sum()} of {len(short)} curators faster"
+higher = f"{(curator_change.quality > 0).sum()} of {len(short)} curators higher"
+
+# Left and centre: one line per curator, green where the bridge did better.
+for ax, column, title, unit, subtitle, better in [
+    (axes[0], "seconds", "Curation time", "Seconds", faster, -1),
+    (axes[1], "quality", "Annotation quality", "Quality score", higher, 1),
+]:
+    for name, m, b in zip(short, curators_m[column], curators_b[column]):
+        color = GREEN if better * (b - m) >= 0 else VERMILION
+        ax.plot([0, 1], [m, b], "o-", color=color, markersize=3.5, linewidth=1.2, label=name)
+    means = condition[column].mean()[list(CONDITIONS)]
+    ax.plot([0, 1], means, "D--", color=INK, linewidth=1.8, markersize=6)  # unlabelled
+    ax.set(xticks=[0, 1], xticklabels=CONDITIONS, xlim=(-0.3, 1.1), ylabel=unit)
+    annotate.label_lines(ax)  # curator names at the line ends, kept apart
+    annotate.axes_title(ax, title, subtitle)
+
+# Right: each curator's change in time against their change in quality.
+ax = axes[2]
+annotate.baseline(ax, axis="y")
+annotate.baseline(ax, axis="x")
+ax.scatter(
+    curator_change.seconds,
+    curator_change.quality,
+    s=30,
+    zorder=2,
+    color=np.where(curator_change.quality >= 0, GREEN, VERMILION),
+)
+for name, x, y in zip(short, curator_change.seconds, curator_change.quality):
+    ax.annotate(name, (x, y), xytext=(5, 3), textcoords="offset points", fontsize=SMALL)
+ax.scatter(*curator_change.mean(), s=45, marker="D", color=INK, zorder=3)
+ax.set(xlabel="Change in time (s)", ylabel="Change in quality")
+mean_seconds, mean_quality = curator_change.mean()
+annotate.axes_title(ax, "Trade-off", f"mean {mean_seconds:+.0f} s, {mean_quality:+.2f} points")
+legend(fig, {"Better with the bridge": GREEN, "Worse with the bridge": VERMILION}, mean_key())
+save(fig, "study1_bridge_effect")
+```
+
+```{python}
+#| label: fig-study1-distributions
+#| fig-cap: "Curation time and annotation quality of every tool, per curator."
+fig, axes = plt.subplots(2, 1, figsize=(WIDTH, 5.2), sharex=True)
+by_curator = study1.assign(curator=study1.curator_name.str.replace("CURATOR_", "C"))
+for ax, column, title, unit in [
+    (axes[0], "seconds", "Curation time", "Seconds"),
+    (axes[1], "quality", "Annotation quality", "Quality score"),
+]:
+    distribution(ax, by_curator, "curator", column, sorted(by_curator.curator.unique()), size=3.5)
+    ax.set_ylabel(unit)
+    annotate.axes_title(ax, title)
+legend(fig, CONDITIONS, tool_key())
+save(fig, "study1_distributions")
+```
+
+### Metadata in the finished entries
+
+```{python}
+#| label: fig-study1-coverage
+#| fig-cap: "Share of entries in which a field is filled, for fields where the conditions differ by at least 5 percentage points."
+fields = sorted({field for entry in study1.record for field in entry} - SERVER_FIELDS)
+filled = pd.DataFrame([{f: not empty(entry.get(f)) for f in fields} for entry in study1.record])
+coverage = 100 * filled.groupby(study1.condition).mean().T
+coverage["difference"] = coverage.Bridge - coverage.Manual
+notable = coverage[coverage.difference.abs() >= 5].sort_values("difference")
+
+fig, ax = plt.subplots(figsize=(WIDTH, 0.27 * len(notable) + 1.1))
+ax.hlines(notable.index, notable.Manual, notable.Bridge, color=RULE, linewidth=4, zorder=1)
+for name, color in CONDITIONS.items():
+    ax.scatter(notable[name], notable.index, color=color, s=45, zorder=2)
+ax.set(xlabel="Entries with the field filled (%)", xlim=(-2, 102))
+grid(ax, "x")
+legend(fig, CONDITIONS)
+save(fig, "study1_field_coverage")
+```
+
+### Suggestion accuracy
+
+```{python}
+#| label: tbl-accuracy
+#| tbl-cap: "Suggestions in the bridge-assisted condition."
+counts = study1.loc[study1.condition == "Bridge", list(NEW_OUTCOMES)]
+per_tool = counts.sum(axis=1)
+measures = {
+    "Accepted unchanged": (counts.unchanged / per_tool, counts.unchanged.sum()),
+    "Kept in some form": (1 - counts.discarded / per_tool, per_tool.sum() - counts.discarded.sum()),
+}
+rows = []
+for label, (share, n) in measures.items():
+    rows.append({
+        "": label,
+        "Median per tool": f"{share.median():.0%}",
+        "IQR": f"{share.quantile(.25):.0%} to {share.quantile(.75):.0%}",
+        "Tools at 100%": f"{(share == 1).sum()} of {len(share)}",
+        "All suggestions": f"{n:.0f} of {per_tool.sum():.0f}",
+    })
+table(rows)
+```
+
+```{python}
+#| label: tbl-fields
+#| tbl-cap: "Suggestion accuracy per metadata field, without the bio.tools identifiers and owners the bridge proposed."
+by_field = (
+    proposals[~proposals.field.isin(SERVER_FIELDS)]
+    .value_counts(["field", "outcome"])
+    .unstack(fill_value=0)[list(NEW_OUTCOMES)]
+)
+total = by_field.sum(axis=1)
+share = by_field.div(total, axis=0).assign(total=total).sort_values("unchanged", ascending=False)
+table([
+    {
+        "Field": field,
+        "Suggestions": f"{row.total:.0f}",
+        "Exactly right": f"{row.unchanged:.0%}",
+        "Kept in some form": f"{row.unchanged + row.modified:.0%}",
+    }
+    for field, row in share.iterrows()
+])
+```
+
+```{python}
+#| label: fig-study1b-fields
+#| fig-cap: "Suggestion outcomes per metadata field."
+fig, ax = plt.subplots(figsize=(WIDTH, 3))
+left = np.zeros(len(share))
+for outcome, color in NEW_COLORS.items():
+    ax.barh(share.index, 100 * share[outcome], 0.68, left, color=color, **plotstyles.ring())
+    left += 100 * share[outcome].to_numpy()
+for field, n in share.total.items():
+    ax.annotate(
+        f"n = {n:.0f}",
+        (100, field),
+        xytext=(5, 0),
+        textcoords="offset points",
+        va="center",
+        fontsize=SMALL,
+        color=MUTED,
+    )
+ax.invert_yaxis()
+ax.set(xlabel="Share of suggestions (%)", xlim=(0, 100))
+grid(ax, "x")
+legend(fig, {NEW_OUTCOMES[k]: c for k, c in NEW_COLORS.items()})
+save(fig, "study1b_field_precision")
+```
+
+```{python}
+#| label: fig-study1b-outcomes
+#| fig-cap: "Suggestion outcomes per tool, grouped by curator."
+fig, ax = plt.subplots(figsize=(WIDTH, 2.8))
+outcome_bars(ax, study1[study1.condition == "Bridge"], NEW_COLORS)
+ax.set_ylabel("Suggestions")
+legend(fig, {NEW_OUTCOMES[k]: c for k, c in NEW_COLORS.items()})
+save(fig, "study1b_outcomes")
+```
+
+## Study 2: improving entries
+
+```{python}
+#| label: tbl-improvement
+#| tbl-cap: "Annotation quality before and after the merge."
+change, n_added = study2.change, study2.added.str.len()
+up, same, down = (change > 0).sum(), (change == 0).sum(), (change < 0).sum()
+sign_test = stats.binomtest(int(up), int(up + down))
+interval = sign_test.proportion_ci(method="exact")
+low, high = bootstrap(change)
+table({
+    "Entries": len(study2),
+    "Improved / unchanged / worse": f"{up} / {same} / {down}",
+    "Mean quality": f"{study2.before.mean():.2f} before, {study2.after.mean():.2f} after",
+    "Median change": f"{change.median():+.2f} points (95% CI {low:+.2f} to {high:+.2f})",
+    "Sign test": (
+        f"p = {sign_test.pvalue:.2g}, {up} of {up + down} changed entries improved "
+        f"(95% CI {interval.low:.0%} to {interval.high:.0%})"
+    ),
+    "Median merge time": f"{study2.seconds.median():.0f} s",
+    "Fields added": f"{n_added.sum()} across {(n_added > 0).sum()} entries",
+    "Change against fields added": correlation(n_added, change),
+    "Change against suggestions accepted": correlation(study2.accepted + study2.modified, change),
+    "Change against merge time": correlation(study2.seconds, change),
+})
+```
+
+```{python}
+#| label: fig-study2-quality
+#| fig-cap: "Left: each entry's annotation quality before and after the merge. Centre: the fields the merge filled. Right: the change in quality against the number of fields filled."
+fig, axes = plt.subplots(1, 3, figsize=(WIDTH, 3.4), width_ratios=[1, 1.15, 1.15])
+
+ax = axes[0]
+for row in study2.sort_values("change").itertuples():
+    color = GREEN if row.change > 0 else NEUTRAL
+    ax.plot(
+        [0, 1], [row.before, row.after], "o-", color=color, alpha=0.65, linewidth=1, markersize=2.8
+    )
+means = [study2.before.mean(), study2.after.mean()]
+ax.plot([0, 1], means, "D--", color=INK, linewidth=1.8, markersize=6)
+ax.set(
+    xticks=[0, 1],
+    xticklabels=["Before", "After"],
+    xlim=(-0.3, 1.3),
+    ylim=(0, 100),
+    ylabel="Quality score",
+)
+annotate.axes_title(ax, "Quality", f"mean {means[0]:.1f} to {means[1]:.1f}")
+
+ax = axes[1]
+added = study2.added.explode().value_counts()
+ax.barh(added.index, added, 0.66, color=GREEN)
+annotate.label_bars(ax)
+ax.invert_yaxis()
+ax.set_xlabel("Entries")
+grid(ax)
+annotate.axes_title(ax, "Fields filled", f"{added.sum()} across {(n_added > 0).sum()} entries")
+
+ax = axes[2]
+jitter = np.random.default_rng(SEED).uniform(-0.15, 0.15, len(study2))
+ax.scatter(
+    n_added + jitter,
+    change,
+    s=26,
+    color=np.where(change > 0, GREEN, NEUTRAL),
+    alpha=0.8,
+    **plotstyles.ring(),
+)
+medians = change.groupby(n_added).median()
+ax.hlines(medians, medians.index - 0.28, medians.index + 0.28, color=INK, linewidth=2)
+ax.set(xlabel="Fields filled", ylabel="Change in quality", xticks=range(n_added.max() + 1))
+annotate.axes_title(
+    ax, "Gain per field", f"Spearman ρ = {stats.spearmanr(n_added, change).statistic:+.2f}"
+)
+median_key = plt.Line2D([], [], color=INK, linewidth=2, label="Median")
+legend(fig, {"Improved": GREEN, "Unchanged": NEUTRAL}, mean_key(), median_key)
+save(fig, "study2_quality_change")
+```
+
+### Suggestion outcomes
+
+```{python}
+#| label: tbl-merge-outcomes
+#| tbl-cap: "How the curators resolved the bridge's suggestions against the existing entry."
+totals = study2[list(MERGE_OUTCOMES)].sum()
+rows = [
+    {"Outcome": MERGE_OUTCOMES[k], "Suggestions": n, "Share": f"{n / totals.sum():.1%}"}
+    for k, n in totals.items()
+]
+table(rows + [{"Outcome": "Total", "Suggestions": totals.sum(), "Share": ""}])
+```
+
+```{python}
+#| label: fig-study2-outcomes
+#| fig-cap: "Suggestion outcomes per entry, grouped by curator."
+fig, ax = plt.subplots(figsize=(WIDTH, 3))
+outcome_bars(ax, study2, MERGE_COLORS)
+ax.set_ylabel("Suggestions")
+legend(fig, {MERGE_OUTCOMES[k]: c for k, c in MERGE_COLORS.items()})
+save(fig, "study2_outcomes")
+```
+
+## Suggestions to GitHub repositories
+
+```{python}
+#| label: tbl-github
+#| tbl-cap: "Tools nominated and the maintainers' responses."
+submitted = suggestions[suggestions.eligible == "yes"]
+status = submitted.pr_status.value_counts()
+issues = submitted[["issues_accepted", "issues_rejected", "issues_open"]].sum().astype(int)
+table({
+    "Tools nominated": len(suggestions),
+    "Maintainers consented": (suggestions.consented == "yes").sum(),
+    "Eligible and submitted": len(submitted),
+    "Pull requests accepted / rejected / open": (
+        f"{status.accepted} / {status.rejected} / {status.open}"
+    ),
+    "Issues opened": submitted.n_issues.sum().astype(int),
+    "Issues accepted / rejected / open": " / ".join(map(str, issues)),
+    "Quality of submitted entries": (
+        f"{submitted.quality_score.min()} to {submitted.quality_score.max()}"
+    ),
+})
+```
