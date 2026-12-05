@@ -1,0 +1,25 @@
+[project]
+name = "bridge-analysis"
+version = "1.0.0"
+description = "Analysis of the metadata bridge between GitHub and bio.tools"
+authors = [{ name = "Mariia Steeghs-Turchina" }]
+readme = "README.md"
+requires-python = ">=3.12,<4.0"
+dependencies = [
+    "jupyter>=1.1",
+    "matplotlib>=3.10",
+    "numpy>=2.2",
+    "pandas>=2.2,<3",
+    "requests>=2.32",
+    "scipy>=1.15",
+    "seaborn>=0.13",
+    # figure style
+    "plotstyles @ git+https://github.com/thatmariia/plot-styles.git@snap1",
+    # quality scores
+    "biotools-annotation-quality-evaluation @ git+https://github.com/bio-tools/bio.tools-annotation-quality-evaluation.git@0.9.1",
+    # alignment of the records merged in Study 2
+    "diff-fuse @ git+https://github.com/bio-tools/diff-fuse.git@v1.0.0#subdirectory=backend",
+]
+
+[tool.poetry]
+package-mode = false

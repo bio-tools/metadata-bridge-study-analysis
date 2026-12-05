@@ -1,0 +1,18 @@
+# local
+data/
+results/
+archive/
+
+# environment
+.venv/
+.env
+
+# caches
+__pycache__/
+.quarto/
+*_files/
+*.quarto_ipynb*
+logs/
+
+.DS_Store
+.claude/
