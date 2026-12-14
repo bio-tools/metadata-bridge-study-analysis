@@ -8,6 +8,8 @@ format:
     code-tools: true
     embed-resources: true
     theme: cosmo
+    include-in-header:
+      text: "<style>.figure-img { height: auto; }</style>"  # keep figures in proportion when narrowed
 execute:
   warning: false
 jupyter: python3
@@ -401,6 +403,7 @@ CONDITIONS = {"Manual": VERMILION, "Bridge": GREEN}
 NEW_COLORS = dict(zip(NEW_OUTCOMES, [GREEN, MINT, VERMILION]))
 MERGE_COLORS = dict(zip(MERGE_OUTCOMES, [GREEN, MINT, LAVENDER, BUTTER, VERMILION]))
 WIDTH = plotstyles.figsize("full")[0]
+HALF, THIRD = WIDTH / 2, WIDTH / 3  # for figures side by side
 SMALL = plotstyles.theme().typography.size("annotation")
 
 
@@ -411,10 +414,11 @@ def grid(ax, axis=None):
         ax.grid(True, axis=axis)
 
 
-def legend(fig, colors, *extra):
+def legend(fig, colors, *extra, columns=None):
     """One key below the figure: a patch per colour, then any extra entries."""
     handles = [Patch(color=color, label=label) for label, color in colors.items()]
-    annotate.legend(fig, handles=[*handles, *extra], columns=3 if len(colors) > 4 else None)
+    columns = columns or (3 if len(colors) > 4 else None)  # default: one row
+    annotate.legend(fig, handles=[*handles, *extra], columns=columns)
 
 
 def key(shape, label, **kwargs):
@@ -505,18 +509,20 @@ def curator_effect(column):
 ```{python}
 #| label: fig-study1-pooled
 #| fig-cap: "Curation time and annotation quality of manually curated and bridge-assisted entries."
-fig, axes = plt.subplots(1, 2, figsize=(WIDTH, 3.5))
+#| fig-subcap: ["Curation time", "Annotation quality"]
+#| layout-ncol: 2
 time_gap = f"{time_b.median() - time_m.median():+.0f} s"
 quality_gap = f"{quality_b.median() - quality_m.median():+.1f} points"
-for ax, column, title, unit, gap in [
-    (axes[0], "seconds", "Curation time", "Seconds", time_gap),
-    (axes[1], "quality", "Annotation quality", "Quality score", quality_gap),
+for name, column, title, unit, gap in [
+    ("time", "seconds", "Curation time", "Seconds", time_gap),
+    ("quality", "quality", "Annotation quality", "Quality score", quality_gap),
 ]:
+    fig, ax = plt.subplots(figsize=(HALF, 3.6))
     distribution(ax, study1, "condition", column, list(CONDITIONS))
     ax.set_ylabel(unit)
     annotate.axes_title(ax, title, f"median {gap} with the bridge")
-legend(fig, CONDITIONS, tool_key())
-save(fig, "study1_pooled")
+    legend(fig, CONDITIONS, tool_key())
+    save(fig, f"study1_pooled_{name}")
 ```
 
 ### Curation time
@@ -621,28 +627,33 @@ table(rows)
 
 ```{python}
 #| label: fig-study1-curators
-#| fig-cap: "Effect of the bridge per curator (C1-C7). Left and centre: each curator's mean curation time and annotation quality. Right: the change in both."
-fig, axes = plt.subplots(1, 3, figsize=(WIDTH, 3.1))
+#| fig-cap: "Effect of the bridge per curator (C1-C7)."
+#| fig-subcap: ["Mean curation time", "Mean annotation quality", "Change in both"]
+#| layout-ncol: 3
 short = curator_change.index.str.replace("CURATOR_", "C")
 faster = f"{(curator_change.seconds < 0).sum()} of {len(short)} curators faster"
 higher = f"{(curator_change.quality > 0).sum()} of {len(short)} curators higher"
+effect = {"Better with the bridge": GREEN, "Worse with the bridge": VERMILION}
 
-# Left and centre: one line per curator, green where the bridge did better.
-for ax, column, title, unit, subtitle, better in [
-    (axes[0], "seconds", "Curation time", "Seconds", faster, -1),
-    (axes[1], "quality", "Annotation quality", "Quality score", higher, 1),
+# (a, b) One line per curator, green where the bridge did better.
+for name, column, title, unit, subtitle, better in [
+    ("time", "seconds", "Curation time", "Seconds", faster, -1),
+    ("quality", "quality", "Annotation quality", "Quality score", higher, 1),
 ]:
-    for name, m, b in zip(short, curators_m[column], curators_b[column]):
+    fig, ax = plt.subplots(figsize=(THIRD, 3.6))
+    for curator, m, b in zip(short, curators_m[column], curators_b[column]):
         color = GREEN if better * (b - m) >= 0 else VERMILION
-        ax.plot([0, 1], [m, b], "o-", color=color, markersize=3.5, linewidth=1.2, label=name)
+        ax.plot([0, 1], [m, b], "o-", color=color, markersize=3.5, linewidth=1.2, label=curator)
     means = condition[column].mean()[list(CONDITIONS)]
     ax.plot([0, 1], means, "D--", color=INK, linewidth=1.8, markersize=6)  # unlabelled
     ax.set(xticks=[0, 1], xticklabels=CONDITIONS, xlim=(-0.3, 1.1), ylabel=unit)
     annotate.label_lines(ax)  # curator names at the line ends, kept apart
     annotate.axes_title(ax, title, subtitle)
+    legend(fig, effect, mean_key(), columns=1)
+    save(fig, f"study1_bridge_effect_{name}")
 
-# Right: each curator's change in time against their change in quality.
-ax = axes[2]
+# (c) Each curator's change in time against their change in quality.
+fig, ax = plt.subplots(figsize=(THIRD, 3.6))
 annotate.baseline(ax, axis="y")
 annotate.baseline(ax, axis="x")
 ax.scatter(
@@ -652,30 +663,32 @@ ax.scatter(
     zorder=2,
     color=np.where(curator_change.quality >= 0, GREEN, VERMILION),
 )
-for name, x, y in zip(short, curator_change.seconds, curator_change.quality):
-    ax.annotate(name, (x, y), xytext=(5, 3), textcoords="offset points", fontsize=SMALL)
+for curator, x, y in zip(short, curator_change.seconds, curator_change.quality):
+    ax.annotate(curator, (x, y), xytext=(5, 3), textcoords="offset points", fontsize=SMALL)
 ax.scatter(*curator_change.mean(), s=45, marker="D", color=INK, zorder=3)
 ax.set(xlabel="Change in time (s)", ylabel="Change in quality")
 mean_seconds, mean_quality = curator_change.mean()
 annotate.axes_title(ax, "Trade-off", f"mean {mean_seconds:+.0f} s, {mean_quality:+.2f} points")
-legend(fig, {"Better with the bridge": GREEN, "Worse with the bridge": VERMILION}, mean_key())
-save(fig, "study1_bridge_effect")
+legend(fig, effect, mean_key(), columns=1)
+save(fig, "study1_bridge_effect_tradeoff")
 ```
 
 ```{python}
 #| label: fig-study1-distributions
 #| fig-cap: "Curation time and annotation quality of every tool, per curator."
-fig, axes = plt.subplots(2, 1, figsize=(WIDTH, 5.2), sharex=True)
+#| fig-subcap: ["Curation time", "Annotation quality"]
+#| layout-ncol: 1
 by_curator = study1.assign(curator=study1.curator_name.str.replace("CURATOR_", "C"))
-for ax, column, title, unit in [
-    (axes[0], "seconds", "Curation time", "Seconds"),
-    (axes[1], "quality", "Annotation quality", "Quality score"),
+for name, column, title, unit in [
+    ("time", "seconds", "Curation time", "Seconds"),
+    ("quality", "quality", "Annotation quality", "Quality score"),
 ]:
+    fig, ax = plt.subplots(figsize=(WIDTH, 3))
     distribution(ax, by_curator, "curator", column, sorted(by_curator.curator.unique()), size=3.5)
     ax.set_ylabel(unit)
     annotate.axes_title(ax, title)
-legend(fig, CONDITIONS, tool_key())
-save(fig, "study1_distributions")
+    legend(fig, CONDITIONS, tool_key())
+    save(fig, f"study1_distributions_{name}")
 ```
 
 ### Metadata in the finished entries
@@ -807,10 +820,16 @@ table({
 
 ```{python}
 #| label: fig-study2-quality
-#| fig-cap: "Left: each entry's annotation quality before and after the merge. Centre: the fields the merge filled. Right: the change in quality against the number of fields filled."
-fig, axes = plt.subplots(1, 3, figsize=(WIDTH, 3.4), width_ratios=[1, 1.15, 1.15])
+#| fig-cap: "Effect of the merge on the existing entries."
+#| fig-subcap:
+#|   - "Quality before and after the merge"
+#|   - "Fields the merge filled"
+#|   - "Change in quality against fields filled"
+#| layout-ncol: 3
+improved = {"Improved": GREEN, "Unchanged": NEUTRAL}
 
-ax = axes[0]
+# (a) Each entry's quality before and after the merge.
+fig, ax = plt.subplots(figsize=(THIRD, 3.8))
 for row in study2.sort_values("change").itertuples():
     color = GREEN if row.change > 0 else NEUTRAL
     ax.plot(
@@ -826,8 +845,11 @@ ax.set(
     ylabel="Quality score",
 )
 annotate.axes_title(ax, "Quality", f"mean {means[0]:.1f} to {means[1]:.1f}")
+legend(fig, improved, mean_key(), columns=1)
+save(fig, "study2_quality_scores")
 
-ax = axes[1]
+# (b) The fields the merge filled; shorter, as it has no legend, so its axis lines up with (a, c).
+fig, ax = plt.subplots(figsize=(THIRD, 3.25))
 added = study2.added.explode().value_counts()
 ax.barh(added.index, added, 0.66, color=GREEN)
 annotate.label_bars(ax)
@@ -835,8 +857,10 @@ ax.invert_yaxis()
 ax.set_xlabel("Entries")
 grid(ax)
 annotate.axes_title(ax, "Fields filled", f"{added.sum()} across {(n_added > 0).sum()} entries")
+save(fig, "study2_fields_filled")
 
-ax = axes[2]
+# (c) The change in quality against the number of fields filled.
+fig, ax = plt.subplots(figsize=(THIRD, 3.8))
 jitter = np.random.default_rng(SEED).uniform(-0.15, 0.15, len(study2))
 ax.scatter(
     n_added + jitter,
@@ -853,8 +877,8 @@ annotate.axes_title(
     ax, "Gain per field", f"Spearman ρ = {stats.spearmanr(n_added, change).statistic:+.2f}"
 )
 median_key = plt.Line2D([], [], color=INK, linewidth=2, label="Median")
-legend(fig, {"Improved": GREEN, "Unchanged": NEUTRAL}, mean_key(), median_key)
-save(fig, "study2_quality_change")
+legend(fig, improved, median_key, columns=1)
+save(fig, "study2_gain_per_field")
 ```
 
 ### Suggestion outcomes
