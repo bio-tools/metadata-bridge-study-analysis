@@ -9,7 +9,7 @@ format:
     embed-resources: true
     theme: cosmo
     include-in-header:
-      text: "<style>.figure-img { height: auto; }</style>"  # keep figures in proportion when narrowed
+      text: "<style>.figure-img { height: auto; }</style>"  # keeps figures in proportion
 execute:
   warning: false
 jupyter: python3
@@ -57,9 +57,10 @@ The curation logs and metadata records come from
 [10.5281/zenodo.24850806](https://doi.org/10.5281/zenodo.24850806), downloaded through the
 Zenodo API on the first run.
 
-- **Study 1** compares creating new bio.tools entries by hand and with the bridge.
-- **Study 2** merges bridge output into entries that already existed.
-- **Suggestions** are the pull requests and issues the bridge opened on GitHub repositories.
+- **Study 1** creates new bio.tools entries by hand and with the bridge (GitHub → bio.tools).
+- **Study 2** merges bridge output (GitHub → bio.tools) into entries that already existed.
+- **Suggestions** is the bridge run bio.tools → GitHub, turning curated registry records into
+  pull requests and issues on the tools' repositories.
 
 The code below downloads the deposit once, checks every file against its Zenodo checksum
 and reads the four logs.
@@ -104,7 +105,7 @@ def record(path: str) -> dict:
 manual = log("curation_log/study1a_manual.tsv")
 bridge = log("curation_log/study1b_bridge.tsv")
 existing = log("curation_log/study2_existing.tsv")
-suggestions = log("suggestions_log/suggestions.tsv")
+nominated = log("suggestions_log/suggestions.tsv")  # Suggestions: one row per nominated tool
 ```
 
 ## Measures
@@ -138,17 +139,18 @@ def with_identifiers(entry: dict, source: dict) -> dict:
     return entry | {k: source[k] for k in identifiers if not entry.get(k) and source.get(k)}
 ```
 
-### Suggestions
+### Proposals
 
-Each non-empty value the bridge proposed counts as one suggestion. In Study 1 it is compared
-with the curator's record. In Study 2 it is compared with both the existing and the merged
-record, aligned with [Diff Fuse](https://github.com/bio-tools/diff-fuse/tree/v1.0.0), the tool
-the curators merged with. Empty and repeated list items are ignored. The code below defines
-the outcome labels, the Study 1 comparison (`new_entry_outcomes`) and the Study 2 alignment
-and comparison (`merge_outcomes`).
+Each non-empty value the bridge proposed for a bio.tools entry counts as one proposal. In
+Study 1 it is compared with the curator's record. In Study 2 it is compared with both the
+existing and the merged record, aligned with [Diff
+Fuse](https://github.com/bio-tools/diff-fuse/tree/v1.0.0), the tool the curators merged with.
+Empty and repeated list items are ignored. The code below defines the outcome labels, the Study
+1 comparison (`new_entry_outcomes`) and the Study 2 alignment and comparison
+(`merge_outcomes`).
 
 ```{python}
-#| label: suggestions
+#| label: proposals
 NEW_OUTCOMES = {
     "unchanged": "Accepted unchanged",
     "modified": "Accepted modified",
@@ -198,7 +200,7 @@ def leaves(value, path=""):
 
 
 def new_entry_outcomes(proposed: dict, curated: dict) -> pd.DataFrame:
-    """Study 1: what the curator did with each suggestion, compared by path."""
+    """Study 1: what the curator did with each proposal, compared by path."""
     final = dict(leaves(curated))
 
     def outcome(path, value):
@@ -285,7 +287,7 @@ def canonical(value):
 
 
 def merge_outcomes(before: dict, proposed: dict, after: dict) -> dict:
-    """Study 2: how each suggestion was resolved against the existing value."""
+    """Study 2: how each proposal was resolved against the existing value."""
     records = {"before": before, "proposed": proposed, "after": after}
     outcomes = dict.fromkeys(MERGE_OUTCOMES, 0)
     for node in nodes(align({name: tidy(entry) for name, entry in records.items()})):
@@ -318,7 +320,7 @@ results to `results/study1.csv` and `results/study2.csv`.
 
 ```{python}
 #| label: measure
-# Study 1: score every finished entry and classify the suggestions in the bridge condition.
+# Study 1: score every finished entry and classify the proposals in the bridge condition.
 manual["record"] = manual.entry_manual_curated.map(record)
 bridge["record"] = bridge.entry_bridge_curated.map(record)
 study1 = (
@@ -340,7 +342,7 @@ outcomes1 = proposals.value_counts(["tool_name", "outcome"]).unstack(fill_value=
 study1 = study1.join(outcomes1[list(NEW_OUTCOMES)], on="tool_name")
 study1.loc[study1.condition == "Manual", list(NEW_OUTCOMES)] = np.nan
 
-# Study 2: score each entry before and after the merge and classify the suggestions.
+# Study 2: score each entry before and after the merge and classify the proposals.
 study2 = existing.rename(columns={"curation_seconds": "seconds"})
 before = study2.entry_existing.map(record)
 proposed = study2.entry_bridge_raw.map(record)
@@ -355,8 +357,11 @@ study1.drop(columns="record").to_csv(RESULTS / "study1.csv", index=False)
 study2.assign(added=study2.added.str.join(";")).to_csv(RESULTS / "study2.csv", index=False)
 ```
 
-This block defines the statistics used below: bootstrap intervals with a fixed seed,
-equivalence tests, Spearman correlations, and a helper that shows results as a table.
+In Study 1, tools were randomly assigned to conditions, six per condition for each curator,
+so differences between curators affect both conditions equally. The tests below compare tools
+and hold the seven curators fixed: they support claims about these curators, not about
+curators in general. This block defines the statistics used: bootstrap intervals with a fixed
+seed, equivalence tests, Spearman correlations, and a helper that shows results as a table.
 
 ```{python}
 #| label: statistics
@@ -712,11 +717,11 @@ legend(fig, CONDITIONS)
 save(fig, "study1_field_coverage")
 ```
 
-### Suggestion accuracy
+### Proposal accuracy
 
 ```{python}
 #| label: tbl-accuracy
-#| tbl-cap: "Suggestions in the bridge-assisted condition."
+#| tbl-cap: "Proposals in the bridge-assisted condition."
 counts = study1.loc[study1.condition == "Bridge", list(NEW_OUTCOMES)]
 per_tool = counts.sum(axis=1)
 measures = {
@@ -730,14 +735,14 @@ for label, (share, n) in measures.items():
         "Median per tool": f"{share.median():.0%}",
         "IQR": f"{share.quantile(.25):.0%} to {share.quantile(.75):.0%}",
         "Tools at 100%": f"{(share == 1).sum()} of {len(share)}",
-        "All suggestions": f"{n:.0f} of {per_tool.sum():.0f}",
+        "All proposals": f"{n:.0f} of {per_tool.sum():.0f}",
     })
 table(rows)
 ```
 
 ```{python}
 #| label: tbl-fields
-#| tbl-cap: "Suggestion accuracy per metadata field, without the bio.tools identifiers and owners the bridge proposed."
+#| tbl-cap: "Proposal accuracy per metadata field, without the bio.tools identifiers and owners the bridge proposed."
 by_field = (
     proposals[~proposals.field.isin(SERVER_FIELDS)]
     .value_counts(["field", "outcome"])
@@ -748,7 +753,7 @@ share = by_field.div(total, axis=0).assign(total=total).sort_values("unchanged",
 table([
     {
         "Field": field,
-        "Suggestions": f"{row.total:.0f}",
+        "Proposals": f"{row.total:.0f}",
         "Exactly right": f"{row.unchanged:.0%}",
         "Kept in some form": f"{row.unchanged + row.modified:.0%}",
     }
@@ -758,7 +763,7 @@ table([
 
 ```{python}
 #| label: fig-study1b-fields
-#| fig-cap: "Suggestion outcomes per metadata field."
+#| fig-cap: "Proposal outcomes per metadata field."
 fig, ax = plt.subplots(figsize=(WIDTH, 3))
 left = np.zeros(len(share))
 for outcome, color in NEW_COLORS.items():
@@ -775,7 +780,7 @@ for field, n in share.total.items():
         color=MUTED,
     )
 ax.invert_yaxis()
-ax.set(xlabel="Share of suggestions (%)", xlim=(0, 100))
+ax.set(xlabel="Share of proposals (%)", xlim=(0, 100))
 grid(ax, "x")
 legend(fig, {NEW_OUTCOMES[k]: c for k, c in NEW_COLORS.items()})
 save(fig, "study1b_field_precision")
@@ -783,10 +788,10 @@ save(fig, "study1b_field_precision")
 
 ```{python}
 #| label: fig-study1b-outcomes
-#| fig-cap: "Suggestion outcomes per tool, grouped by curator."
+#| fig-cap: "Proposal outcomes per tool, grouped by curator."
 fig, ax = plt.subplots(figsize=(WIDTH, 2.8))
 outcome_bars(ax, study1[study1.condition == "Bridge"], NEW_COLORS)
-ax.set_ylabel("Suggestions")
+ax.set_ylabel("Proposals")
 legend(fig, {NEW_OUTCOMES[k]: c for k, c in NEW_COLORS.items()})
 save(fig, "study1b_outcomes")
 ```
@@ -813,7 +818,7 @@ table({
     "Median merge time": f"{study2.seconds.median():.0f} s",
     "Fields added": f"{n_added.sum()} across {(n_added > 0).sum()} entries",
     "Change against fields added": correlation(n_added, change),
-    "Change against suggestions accepted": correlation(study2.accepted + study2.modified, change),
+    "Change against proposals accepted": correlation(study2.accepted + study2.modified, change),
     "Change against merge time": correlation(study2.seconds, change),
 })
 ```
@@ -841,7 +846,7 @@ ax.set(
     xticks=[0, 1],
     xticklabels=["Before", "After"],
     xlim=(-0.3, 1.3),
-    ylim=(0, 100),
+    ylim=(45, 75),  # every score lies between 48 and 75
     ylabel="Quality score",
 )
 annotate.axes_title(ax, "Quality", f"mean {means[0]:.1f} to {means[1]:.1f}")
@@ -881,40 +886,40 @@ legend(fig, improved, median_key, columns=1)
 save(fig, "study2_gain_per_field")
 ```
 
-### Suggestion outcomes
+### Proposal outcomes
 
 ```{python}
 #| label: tbl-merge-outcomes
-#| tbl-cap: "How the curators resolved the bridge's suggestions against the existing entry."
+#| tbl-cap: "How the curators resolved the bridge's proposals against the existing entry."
 totals = study2[list(MERGE_OUTCOMES)].sum()
 rows = [
-    {"Outcome": MERGE_OUTCOMES[k], "Suggestions": n, "Share": f"{n / totals.sum():.1%}"}
+    {"Outcome": MERGE_OUTCOMES[k], "Proposals": n, "Share": f"{n / totals.sum():.1%}"}
     for k, n in totals.items()
 ]
-table(rows + [{"Outcome": "Total", "Suggestions": totals.sum(), "Share": ""}])
+table(rows + [{"Outcome": "Total", "Proposals": totals.sum(), "Share": ""}])
 ```
 
 ```{python}
 #| label: fig-study2-outcomes
-#| fig-cap: "Suggestion outcomes per entry, grouped by curator."
+#| fig-cap: "Proposal outcomes per entry, grouped by curator."
 fig, ax = plt.subplots(figsize=(WIDTH, 3))
 outcome_bars(ax, study2, MERGE_COLORS)
-ax.set_ylabel("Suggestions")
+ax.set_ylabel("Proposals")
 legend(fig, {MERGE_OUTCOMES[k]: c for k, c in MERGE_COLORS.items()})
 save(fig, "study2_outcomes")
 ```
 
-## Suggestions to GitHub repositories
+## Suggestions (bio.tools → GitHub)
 
 ```{python}
 #| label: tbl-github
 #| tbl-cap: "Tools nominated and the maintainers' responses."
-submitted = suggestions[suggestions.eligible == "yes"]
+submitted = nominated[nominated.eligible == "yes"]
 status = submitted.pr_status.value_counts()
 issues = submitted[["issues_accepted", "issues_rejected", "issues_open"]].sum().astype(int)
 table({
-    "Tools nominated": len(suggestions),
-    "Maintainers consented": (suggestions.consented == "yes").sum(),
+    "Tools nominated": len(nominated),
+    "Maintainers consented": (nominated.consented == "yes").sum(),
     "Eligible and submitted": len(submitted),
     "Pull requests accepted / rejected / open": (
         f"{status.accepted} / {status.rejected} / {status.open}"
