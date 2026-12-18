@@ -39,5 +39,6 @@ date the links are those of today, and entries deleted since then are missing.
 
 ```
 analysis.qmd              the analysis
+analysis.html             the rendered analysis
 fetch_biotools_stats.py   bio.tools entries per repository provider
 ```

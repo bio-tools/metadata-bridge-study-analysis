@@ -47,10 +47,11 @@ def fetch_entries(until: date) -> list[dict]:
     session.mount("https://", HTTPAdapter(max_retries=retry))
 
     # Oldest first, so that fetching can stop at the first entry past the date.
-    params = {"format": "json", "sort": "additionDate", "ord": "asc", "per_page": 100, "page": 1}
+    params = {"format": "json", "sort": "additionDate", "ord": "asc", "per_page": 100}
+    page_number = 1
     entries = {}
     while True:
-        response = session.get(API, params=params, timeout=120)
+        response = session.get(API, params=params | {"page": page_number}, timeout=120)
         response.raise_for_status()
         page = response.json()
         for entry in page["list"]:
@@ -67,7 +68,7 @@ def fetch_entries(until: date) -> list[dict]:
         print(f"\r{len(entries)} of at most {page['count']} entries", end="", flush=True)
         if not page["next"]:
             return list(entries.values())
-        params["page"] += 1
+        page_number += 1
 
 
 def repository_provider(url: str) -> str | None:
@@ -158,7 +159,7 @@ def biotools_stats(until: date, providers: list[str] | None = None) -> pd.DataFr
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description="Count bio.tools entries by repository provider.")
     parser.add_argument("date", type=date.fromisoformat, help="last date to include, YYYY-MM-DD")
     parser.add_argument("--providers", nargs="+", choices=PROVIDERS, default=list(PROVIDERS))
     args = parser.parse_args()
