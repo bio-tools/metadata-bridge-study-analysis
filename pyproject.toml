@@ -1,9 +1,20 @@
 [project]
-name = "bridge-analysis"
+name = "metadata-bridge-study-analysis"
 version = "1.0.0"
 description = "Analysis of the metadata bridge between GitHub and bio.tools"
-authors = [{ name = "Mariia Steeghs-Turchina" }]
+authors = [
+    { name = "Mariia Steeghs-Turchina" },
+    { name = "Ana I. S. Mendes" },
+    { name = "Erik Jaaniso" },
+    { name = "Ove Johan Ragnar Gustafsson" },
+    { name = "Walter Baccinelli" },
+    { name = "Vedran Kasalica" },
+    { name = "Anna Niehues" },
+    { name = "Magnus Palmblad" },
+    { name = "Veit Schwämmle" },
+]
 readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.12,<4.0"
 dependencies = [
     "jupyter>=1.1",

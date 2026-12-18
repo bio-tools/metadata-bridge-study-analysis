@@ -1,0 +1,87 @@
+cff-version: 1.2.0
+message: "If you use this analysis, please cite it as below."
+title: "Metadata bridge between GitHub and bio.tools: analysis"
+type: software
+version: 1.0.0
+license: Apache-2.0
+repository-code: "https://github.com/bio-tools/metadata-bridge-study-analysis"
+abstract: >-
+  Analysis of the studies of a bidirectional metadata bridge between GitHub
+  and bio.tools, with statistics on the repositories of bio.tools entries.
+keywords:
+  - bio.tools
+  - GitHub
+  - metadata
+  - research software
+authors:
+  - given-names: Mariia
+    family-names: Steeghs-Turchina
+    orcid: "https://orcid.org/0000-0002-0852-4752"
+  - given-names: Ana I. S.
+    family-names: Mendes
+    orcid: "https://orcid.org/0009-0008-5170-0927"
+  - given-names: Erik
+    family-names: Jaaniso
+    orcid: "https://orcid.org/0009-0003-4246-6546"
+  - given-names: Ove Johan Ragnar
+    family-names: Gustafsson
+    orcid: "https://orcid.org/0000-0002-2977-5032"
+  - given-names: Walter
+    family-names: Baccinelli
+    orcid: "https://orcid.org/0000-0001-8888-4792"
+  - given-names: Vedran
+    family-names: Kasalica
+    orcid: "https://orcid.org/0000-0002-0097-1056"
+  - given-names: Anna
+    family-names: Niehues
+    orcid: "https://orcid.org/0000-0002-9839-5439"
+  - given-names: Magnus
+    family-names: Palmblad
+    orcid: "https://orcid.org/0000-0002-5865-8994"
+  - given-names: Veit
+    family-names: Schwämmle
+    orcid: "https://orcid.org/0000-0002-9708-6722"
+references:
+  - type: data
+    title: "Metadata bridge between GitHub and bio.tools: study data"
+    doi: 10.5281/zenodo.24850806
+    authors:
+      - given-names: Mariia
+        family-names: Steeghs-Turchina
+      - given-names: Ana
+        family-names: Mendes
+      - given-names: Johan
+        family-names: Gustafsson
+      - given-names: Walter
+        family-names: Baccinelli
+      - given-names: Vedran
+        family-names: Kasalica
+      - given-names: Anna
+        family-names: Niehues
+      - given-names: Magnus
+        family-names: Palmblad
+      - given-names: Veit
+        family-names: Schwämmle
+  - type: software
+    title: "metadata-bridge: a bidirectional metadata bridge between registries and repositories"
+    doi: 10.5281/zenodo.24595831
+    repository-code: "https://github.com/bio-tools/metadata-bridge"
+    authors:
+      - given-names: Mariia
+        family-names: Steeghs-Turchina
+      - given-names: Anna
+        family-names: Niehues
+      - given-names: Ana
+        family-names: Mendes
+      - given-names: Erik
+        family-names: Jaaniso
+      - given-names: Johan
+        family-names: Gustafsson
+      - given-names: Walter
+        family-names: Baccinelli
+      - given-names: Vedran
+        family-names: Kasalica
+      - given-names: Magnus
+        family-names: Palmblad
+      - given-names: Veit
+        family-names: Schwämmle

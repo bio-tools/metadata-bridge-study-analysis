@@ -1,5 +1,24 @@
 ---
 title: "Metadata bridge between GitHub and bio.tools: analysis"
+author:
+  - name: Mariia Steeghs-Turchina
+    orcid: 0000-0002-0852-4752
+  - name: Ana I. S. Mendes
+    orcid: 0009-0008-5170-0927
+  - name: Erik Jaaniso
+    orcid: 0009-0003-4246-6546
+  - name: Ove Johan Ragnar Gustafsson
+    orcid: 0000-0002-2977-5032
+  - name: Walter Baccinelli
+    orcid: 0000-0001-8888-4792
+  - name: Vedran Kasalica
+    orcid: 0000-0002-0097-1056
+  - name: Anna Niehues
+    orcid: 0000-0002-9839-5439
+  - name: Magnus Palmblad
+    orcid: 0000-0002-5865-8994
+  - name: Veit Schwämmle
+    orcid: 0000-0002-9708-6722
 format:
   html:
     toc: true
