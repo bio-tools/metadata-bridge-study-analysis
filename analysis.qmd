@@ -15,8 +15,8 @@ execute:
 jupyter: python3
 ---
 
-The first block loads the libraries and fixes the Zenodo record, the random seed and the
-folder for results.
+The first block loads the libraries and fixes the Zenodo record, the date of the registry
+statistics, the random seed and the folder for results.
 
 ```{python}
 #| label: setup
@@ -26,6 +26,7 @@ import json
 import logging
 import re
 import zipfile
+from datetime import date
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -43,8 +44,10 @@ from biotools_quality.analyzers.quality_analyzer import QualityAnalyzer
 from diff_fuse.domain.array_keys import suggest_keys_for_array
 from diff_fuse.domain.diff import build_stable_root_diff_tree
 from diff_fuse.models.arrays import ArrayStrategy, ArrayStrategyMode
+from fetch_biotools_stats import biotools_stats
 
 ZENODO_RECORD = 24850806
+BIOTOOLS_DATE = date(2026, 12, 18)  # last date for the registry statistics
 SEED = 20260814
 RESULTS = Path("results")
 FIGURES = RESULTS / "figures"
@@ -930,4 +933,35 @@ table({
         f"{submitted.quality_score.min()} to {submitted.quality_score.max()}"
     ),
 })
+```
+
+## Repositories in bio.tools
+
+How many bio.tools entries have a repository, and where it is hosted. These numbers come from
+the live registry through `fetch_biotools_stats.py`, not from the Zenodo deposit. An entry
+counts for a provider if its homepage, or a link of type "Repository", is a repository URL
+there. If the two point to different providers, the entry counts as a conflict instead.
+
+The entries are fetched on every render, which takes a few minutes for a recent date. bio.tools
+only serves the current version of each entry, so the numbers can change between renders.
+
+```{python}
+#| label: biotools
+#| output: false
+registry = biotools_stats(BIOTOOLS_DATE)
+```
+
+```{python}
+#| label: tbl-biotools
+#| tbl-cap: "bio.tools entries by repository provider."
+table([
+    {"Provider": name, "Entries": f"{row.entries:,.0f}", "Share": f"{row.percent:.2f}%"}
+    for name, row in registry.iterrows()
+])
+```
+
+```{python}
+#| echo: false
+#| output: asis
+print(f"Entries added up to {BIOTOOLS_DATE}, fetched on {date.today()}.")
 ```
